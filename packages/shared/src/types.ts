@@ -420,6 +420,152 @@ export interface TaskGitInfo {
  */
 export type TaskLinkKind = "fix_and_rereview" | "review_only" | "rerun";
 
+// ---------------------------------------------------------------------------
+// 관리형 후속 작업 (managedFollowUp) — 호출자가 명시적으로 요청한 Task에 한해
+// 서버가 리뷰 WARNING 이후의 후속 수정·재검토를 직접 이어서 실행한다. 전역
+// Auto Fix Loop(`Settings.autoFixEnabled`)와는 별개 경로이며 그 설정을 읽지 않는다.
+// ---------------------------------------------------------------------------
+
+/** 같은 이슈가 최초 발견을 포함해 이 횟수만큼 발견되면 체인을 중단한다. */
+export const MANAGED_FOLLOW_UP_REPEAT_LIMIT = 4;
+/** 한 체인에서 서버가 만들 수 있는 후속 수정 Task의 전체 안전 상한. */
+export const MANAGED_FOLLOW_UP_MAX_ITERATIONS = 10;
+
+export type ManagedFollowUpStatus = "ACTIVE" | "COMPLETED" | "STOPPED";
+
+/** 체인이 사람의 판단을 기다리며 멈춘 이유. `STOPPED` 상태에서만 값이 있다. */
+export type ManagedFollowUpStopReason =
+  | "REPEATED_ISSUE"
+  | "ITERATION_LIMIT"
+  | "SECURITY_BLOCKING"
+  | "NEEDS_CLARIFICATION"
+  | "RISKY_CHANGE"
+  | "REVIEW_FAILED"
+  | "REVIEW_PARSE_FAILED"
+  | "REVIEW_SKIPPED"
+  | "REVIEW_INCONSISTENT"
+  | "INSUFFICIENT_EVIDENCE"
+  | "EXECUTION_FAILED"
+  | "CANCELLED"
+  | "START_FAILED"
+  | "BRANCH_CHANGED"
+  | "SERVER_RESTARTED";
+
+export const MANAGED_FOLLOW_UP_STOP_REASON_LABEL: Record<ManagedFollowUpStopReason, string> = {
+  REPEATED_ISSUE: "같은 이슈 반복",
+  ITERATION_LIMIT: "후속 수정 상한 도달",
+  SECURITY_BLOCKING: "보안 HIGH/CRITICAL 이슈",
+  NEEDS_CLARIFICATION: "요구사항 확인 필요",
+  RISKY_CHANGE: "위험한 변경 필요",
+  REVIEW_FAILED: "리뷰 실행 실패",
+  REVIEW_PARSE_FAILED: "리뷰 결과 파싱 실패",
+  REVIEW_SKIPPED: "리뷰 생략됨",
+  REVIEW_INCONSISTENT: "리뷰 채점 모순·불완전",
+  INSUFFICIENT_EVIDENCE: "해결 근거 부족",
+  EXECUTION_FAILED: "실행 실패",
+  CANCELLED: "작업 취소됨",
+  START_FAILED: "후속 작업 시작 실패",
+  BRANCH_CHANGED: "작업 브랜치 변경됨",
+  SERVER_RESTARTED: "서버 재시작으로 중단",
+};
+
+/** 추적 대상의 종류. 리뷰 지적(ISSUE)과 FAIL로 채점된 완료 조건(CRITERION)은 따로 센다. */
+export type ManagedIssueKind = "ISSUE" | "CRITERION";
+
+/**
+ * 한 체인 안에서 같은 이슈가 몇 번의 리뷰에서 발견됐는지. 리뷰 1회당 최대 1회만 센다.
+ * 한 번 기록된 항목은 해결돼도 지우지 않는다 — 이후 모든 재검토가 최초 리뷰부터의 지적
+ * 전부를 다시 확인해야 하기 때문이다.
+ */
+export interface ManagedIssueOccurrence {
+  /**
+   * 체인 안에서 바뀌지 않는 식별자. 리뷰 지적은 서버가 처음 발견한 순서대로 `MI-1`,
+   * `MI-2`…를 붙이고 후속 리뷰어에게 그대로 알려 준다. 완료 조건은 `AC:<조건 id>`다.
+   */
+  id: string;
+  kind: ManagedIssueKind;
+  /** 식별자 없이 다시 적힌 지적을 문구로 맞춰 보는 보조 키. 서버만 만들고 비교한다. */
+  key: string;
+  count: number;
+  severity: ReviewIssueSeverity | null;
+  category: ReviewIssueCategory | null;
+  file: string;
+  /** 최초 발견 당시의 지적 문구. */
+  message: string;
+  firstTaskId: string;
+  lastTaskId: string;
+  /** 가장 최근에 평가한 리뷰에서도 미해결로 확인됐는지. */
+  open: boolean;
+}
+
+/** 체인 전체 상태. 최초 Task 한 곳에만 저장해 두 벌이 갈라지지 않게 한다. */
+export interface ManagedFollowUpChain {
+  status: ManagedFollowUpStatus;
+  stopReason: ManagedFollowUpStopReason | null;
+  stopDetail: string | null;
+  /** 최초 Task부터 생성 순서대로. 서버가 직접 만든 Task만 들어간다. */
+  taskIds: string[];
+  /** 이미 판정을 마친 Task. 같은 결과를 두 번 처리하지 않기 위한 기록이다. */
+  evaluatedTaskIds: string[];
+  issueOccurrences: ManagedIssueOccurrence[];
+  /** 최종 재리뷰 PASS 근거로 서버가 READY 처리한 조상 Task. */
+  resolvedTaskIds: string[];
+  finalSummary: string | null;
+  updatedAt: string;
+}
+
+/** Task가 관리형 체인에 속한다는 서버 소유 표식. 외부 입력으로는 만들 수 없다. */
+export interface ManagedFollowUpLink {
+  rootTaskId: string;
+  /** 최초 Task는 0, 후속 수정 Task는 1부터. */
+  iteration: number;
+  /** 최초 Task에만 있다. */
+  chain: ManagedFollowUpChain | null;
+}
+
+/** 서버가 WARNING Task를 자동으로 READY 처리했을 때 남기는 근거. 리뷰 원본은 그대로 둔다. */
+export interface ManagedResolution {
+  resolvedAt: string;
+  /** 최종 재리뷰 PASS를 낸 Task. */
+  resolvedByTaskId: string;
+  evidence: string;
+}
+
+export type TaskChainMemberRole = "ROOT" | "FOLLOW_UP";
+
+export interface TaskChainMember {
+  taskId: string;
+  jobId: string;
+  role: TaskChainMemberRole;
+  iteration: number;
+  status: TaskStatus;
+  /** 이 Task의 마지막 리뷰 결과. 리뷰가 실행되지 않았으면 null. */
+  reviewResult: "PASS" | "WARNING" | null;
+  issueCount: number;
+  autoResolved: boolean;
+}
+
+/** `get_task_chain`(MCP)과 `GET /api/tasks/:id/chain`(REST)이 함께 쓰는 응답. */
+export interface TaskChainView {
+  /** false면 관리형 체인이 아닌 일반 Task이며 나머지 값은 그 Task 하나만 설명한다. */
+  managed: boolean;
+  rootTaskId: string;
+  rootJobId: string;
+  status: ManagedFollowUpStatus | null;
+  needsDecision: boolean;
+  stopReason: ManagedFollowUpStopReason | null;
+  stopReasonLabel: string | null;
+  stopDetail: string | null;
+  /** 서버가 만든 후속 수정 Task 수. */
+  iterationCount: number;
+  maxIterations: number;
+  repeatLimit: number;
+  tasks: TaskChainMember[];
+  /** 2회 이상 발견된 이슈. */
+  repeatedIssues: ManagedIssueOccurrence[];
+  finalSummary: string | null;
+}
+
 export interface Task {
   id: string;
   /** Short, human-friendly, permanent identifier (e.g. "T-1042"). Safe to use in chat/MCP/Dashboard instead of the UUID. */
@@ -461,6 +607,10 @@ export interface Task {
   reviewLoopCount?: number;
   /** Set (once, true) by the Auto Fix orchestrator when this WARNING Task's own chain has already used up `Settings.maxReviewLoops` automatic attempts — the one authoritative signal the web UI's Needs Attention reason ("REVIEW_LOOP_EXCEEDED") reads, instead of re-comparing `reviewLoopCount` against Settings itself. */
   reviewLoopExceeded?: boolean;
+  /** 관리형 후속 작업 체인 소속. 서버만 설정하며 일반 Task에는 없다. */
+  managedFollowUp?: ManagedFollowUpLink | null;
+  /** 관리형 체인의 최종 재리뷰 PASS로 서버가 이 Task를 READY 처리한 근거. */
+  managedResolution?: ManagedResolution | null;
   /** Changed-file count captured once at Task completion (best-effort — omitted if git couldn't be queried at that moment), reused by the Daily Summary so it never has to re-run git per Task per view. */
   changedFilesCount?: number;
 
@@ -504,6 +654,12 @@ export interface CreateTaskInput {
   acceptanceCriteria?: AcceptanceCriterion[] | null;
   /** Internal — set only by the server's own Auto Fix orchestrator when it creates a follow-up Task; not part of the REST/MCP `taskSpecShape` input, so an external caller can never set this directly. */
   reviewLoopCount?: number;
+  /**
+   * 리뷰 WARNING 이후의 후속 수정·재검토를 서버가 이어서 실행하도록 명시적으로
+   * 요청한다. `purpose: "implement"` 기본 워크플로에서만 허용되며, 전역
+   * `Settings.autoFixEnabled` 값과 무관하게 이 요청이 있는 Task에만 적용된다.
+   */
+  managedFollowUp?: boolean;
 }
 
 export interface ChangedFile {

@@ -2,6 +2,7 @@ import { config } from "./config";
 import { createApp } from "./server/app";
 import { taskStore } from "./tasks/task-store";
 import { recoverInterruptedTasks } from "./tasks/recover-interrupted";
+import { stopInterruptedManagedChains } from "./tasks/managed-follow-up-service";
 
 taskStore.init();
 
@@ -12,6 +13,14 @@ const { recovered } = recoverInterruptedTasks();
 if (recovered.length > 0) {
   console.warn(
     `[server] 이전 실행이 중단된 Task ${recovered.length}건을 실패 처리했습니다: ${recovered.join(", ")}`,
+  );
+}
+
+// 중단된 Task를 실패 처리한 뒤여야 체인이 그 결과를 보고 멈출 수 있다.
+const stoppedChains = stopInterruptedManagedChains();
+if (stoppedChains.length > 0) {
+  console.warn(
+    `[server] 진행 중이던 자동 후속 체인 ${stoppedChains.length}건을 멈췄습니다: ${stoppedChains.join(", ")}`,
   );
 }
 

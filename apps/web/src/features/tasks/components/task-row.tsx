@@ -13,9 +13,11 @@ import {
   AGENT_LABEL,
   ATTENTION_REASON_LABEL,
   attentionReasonOf,
+  managedChainOf,
   taskActivityPhrase,
   type AttentionReason,
 } from "../workflow-labels";
+import { useTaskList } from "../hooks/use-task-list";
 import { compareReviewIssueSeverity } from "../types";
 import type { TaskListItem } from "../types";
 
@@ -81,6 +83,8 @@ const ATTENTION_REASON_TONE: Record<AttentionReason, Tone> = {
   EXECUTION_FAILED: "danger",
   SECURITY_CRITICAL: "danger",
   SECURITY_HIGH: "danger",
+  MANAGED_IN_PROGRESS: "info",
+  MANAGED_DECISION_REQUIRED: "danger",
   REVIEW_LOOP_EXCEEDED: "danger",
   REQUIREMENT_CLARIFICATION: "warning",
   REVIEW_FAILED: "danger",
@@ -228,7 +232,8 @@ function RowShell({
   className?: string;
 }) {
   const result = resultLine(task);
-  const attentionReason = attentionReasonOf(task);
+  const { tasks } = useTaskList();
+  const attentionReason = attentionReasonOf(task, managedChainOf(task, tasks));
   const agents = Array.from(new Set(task.workflow.steps.map((s) => s.agent)));
   // py-4, on the documented 4px scale (see globals.css "Spacing"). Rows that
   // carry two lines — title, then outcome — kept the padding chosen when they

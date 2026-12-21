@@ -65,8 +65,8 @@ for each Step in workflow.steps, in order:
 all Steps done: any review Step reported "WARNING"? → status = WARNING
                                          otherwise    → status = READY
    ▼
-completedAt set, Markdown history written/updated, Windows notification
-fired for READY / WARNING / FAILED
+completedAt set, Markdown history written/updated, OS notification
+(Windows toast / macOS Notification Center) fired for READY / WARNING / FAILED
 ```
 
 ## Review Steps only run when there's something to review
@@ -77,10 +77,79 @@ Before a `review`-action Step runs, the executor checks `git diff` /
 `analyze`-only Workflow (or any Workflow whose earlier Steps made no
 changes) never burns a Codex/Claude review call for nothing.
 
+## Managed follow-up chain (opt-in per Task)
+
+A Task created with `managedFollowUp: true` (allowed only for an explicit
+`purpose: "implement"`) starts a server-owned chain. Every time a chain
+member reaches a terminal status, `managed-follow-up-service.ts` decides, in
+this order:
+
+```
+CANCELLED / FAILED                         → chain STOPPED
+review skipped / failed / unparseable      → chain STOPPED
+grading not explicit or incomplete         → chain STOPPED (REVIEW_INCONSISTENT)
+Security HIGH/CRITICAL, needsClarification,
+riskyChangeDetected                        → chain STOPPED
+contradictory answer (PASS with issues,
+WARNING with nothing to fix, …)            → chain STOPPED (REVIEW_INCONSISTENT)
+reviewer UNCERTAIN about a prior issue     → chain STOPPED (INSUFFICIENT_EVIDENCE)
+review PASS + evidence                     → ancestor WARNINGs → READY, chain COMPLETED
+review PASS without evidence               → chain STOPPED (INSUFFICIENT_EVIDENCE)
+same issue seen for the 4th time           → chain STOPPED (REPEATED_ISSUE)
+10 follow-up Tasks already created         → chain STOPPED (ITERATION_LIMIT)
+otherwise                                  → new fix_and_rereview Task, started immediately
+```
+
+The decision is made from the review's **raw answer**, re-read strictly by
+`managed-review.ts` — not from the stored, leniently normalized
+`ReviewOutcome`. Every chain criterion must be graded exactly once with an
+explicit `PASS`/`FAIL`, severities/categories/flags must be valid, and (for a
+follow-up) every issue ever raised in the chain must carry a verdict. The
+lenient `parseReviewJson` used by ordinary Tasks is unchanged. "Evidence" for
+completion means: zero issues, all original criteria `PASS`, and every prior
+issue `RESOLVED` with a stated reason.
+
+Issues are tracked by a stable id (`MI-1`, `MI-2`, …) assigned on first
+sighting and kept for the life of the chain. A follow-up's review Step is
+given the whole ledger — not just the previous review's issues — and answers
+`priorIssues[{id, status, reason}]` plus a `priorIssueId` on each issue it
+reports; whether a reworded finding is the same problem is the reviewer's
+call, and `UNCERTAIN` stops the chain. Each id is counted at most once per
+review; a FAILed criterion is counted separately under its own id.
+
+Chain state lives on the root Task only (`managedFollowUp.chain`). A member
+is recorded in `evaluatedTaskIds` before its decision is acted on, so a
+repeated terminal signal never creates a second follow-up. On boot, a chain
+that was still `ACTIVE` is stopped (`SERVER_RESTARTED`) rather than resumed.
+Per-Task notifications are suppressed while the chain is active; one
+notification is sent when it completes or stops.
+
+Guards around a chain:
+
+- When a chain stops while its last Task is `READY` (review skipped, or a PASS
+  the server would not trust), that Task is set back to `WARNING` so nothing
+  awaiting a decision reads as done. Review results are left untouched.
+- `resolve-warning` and delete are refused (409) for members of an `ACTIVE`
+  chain.
+- `startTask` refuses (409) a chain member unless the chain is `ACTIVE` and
+  that Task is its last, never-evaluated, `QUEUED` member — a stopped chain's
+  queued/failed/cancelled Task cannot be restarted into an untracked write.
+
+See README's "관리형 후속 작업" section for the full contract.
+
+## Starting a Task
+
+`startTask` checks status, chain membership and the same-project guard, then
+awaits a git check, then **re-reads the Task and repeats every check**. From
+that second check to `executeTask` registering the run there is no `await`,
+so two concurrent starts (same Task, or two Tasks on one project) cannot both
+proceed, and a Task cancelled during the git check is not started.
+
 ## Explicit non-goals (by design, not oversight)
 
-- A `WARNING` review never triggers another implement/analyze run. There is
-  no auto-fix loop. The user reads the issues and decides what to do next.
+- A `WARNING` review never triggers another implement/analyze run unless it
+  was opted into — globally via Settings' Auto Fix, or per Task via
+  `managedFollowUp`. Otherwise the user reads the issues and decides.
 - Each `review` Step runs **at most once** per Task attempt.
 - Cancelling only kills that Task's own active Step's process tree
   (`taskkill /T /F` on Windows) — other tasks, including ones on the same

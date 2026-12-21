@@ -26,6 +26,7 @@ import { statusGroupOf } from "../types";
 import {
   ATTENTION_REASON_LABEL,
   attentionReasonOf,
+  managedChainOf,
   type AttentionReason,
 } from "../workflow-labels";
 import type { TaskListItem } from "../types";
@@ -95,16 +96,18 @@ const SECTION_LABEL: Record<"active" | "attention" | "done", string> = {
 const ATTENTION_REASON_ORDER: AttentionReason[] = [
   "SECURITY_CRITICAL",
   "SECURITY_HIGH",
+  "MANAGED_DECISION_REQUIRED",
   "REVIEW_NEEDS_FIX",
   "REVIEW_FAILED",
   "EXECUTION_FAILED",
+  "MANAGED_IN_PROGRESS",
 ];
 
 /** "리뷰 수정 필요 2 · 실행 실패 1" — omits any reason with zero Tasks. `null` when nothing to break down (e.g. a lone Task, or reasons not yet derivable). */
-function attentionBreakdownText(items: TaskListItem[]): string | null {
+function attentionBreakdownText(items: TaskListItem[], allTasks: TaskListItem[]): string | null {
   const counts: Partial<Record<AttentionReason, number>> = {};
   for (const t of items) {
-    const reason = attentionReasonOf(t);
+    const reason = attentionReasonOf(t, managedChainOf(t, allTasks));
     if (reason) counts[reason] = (counts[reason] ?? 0) + 1;
   }
   const parts = ATTENTION_REASON_ORDER.filter((r) => counts[r]).map(
@@ -432,7 +435,7 @@ export function TaskList() {
                       <span className="mono text-fg-faint">{section.items.length}</span>
                       {section.key === "attention" ? (
                         <span className="font-normal text-fg-faint">
-                          {attentionBreakdownText(section.items)}
+                          {attentionBreakdownText(section.items, allTasks)}
                         </span>
                       ) : null}
                     </div>

@@ -82,6 +82,15 @@ export const taskSpecShape = {
     .describe(
       "이 Task의 완료 조건 목록 (선택). 생략하면 첫 리뷰 실행 시 지시사항으로부터 자동으로 도출된다.",
     ),
+  managedFollowUp: z
+    .boolean()
+    .optional()
+    .describe(
+      "true면 리뷰 WARNING 이후의 후속 수정·재검토를 서버가 직접 이어서 실행한다 (선택, 기본 false). " +
+        'purpose를 "implement"로 명시한 Task에만 허용되며 workflow/parentTaskId/linkKind와 함께 쓸 수 ' +
+        "없다. 사용자가 이 구현 작업의 자동 후속 수정까지 승인한 경우에만 지정하라. Settings의 Auto " +
+        "Fix 설정과 무관하게 이 Task에만 적용된다.",
+    ),
   // reviewLoopCount is deliberately NOT part of this shape — it's set only by
   // the server's own Auto Fix orchestrator when it creates a follow-up Task
   // directly via taskService.createTask, never by an external REST/MCP caller.

@@ -44,6 +44,9 @@ function reviewOutcomeOf(step: WorkflowStep | undefined): ReviewOutcome | null {
 export async function evaluateAndMaybeAutoFix(taskId: string): Promise<void> {
   const task = taskStore.get(taskId);
   if (!task || task.status !== "WARNING") return;
+  // 관리형 체인의 Task는 managed-follow-up-service만 이어 간다. 두 경로가 같은 WARNING에
+  // 후속 Task를 하나씩 만들면 같은 프로젝트에서 수정이 겹친다.
+  if (task.managedFollowUp) return;
 
   const settings = settingsService.get();
   if (!settings.autoFixEnabled) return;

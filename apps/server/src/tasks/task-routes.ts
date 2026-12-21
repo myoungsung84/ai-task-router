@@ -83,6 +83,11 @@ taskRouter.get("/:id/result", (req, res) => {
   res.json(taskService.getTaskResult(requireIdParam(req)));
 });
 
+// 관리형 후속 작업 체인 조회 — MCP `get_task_chain`과 같은 응답.
+taskRouter.get("/:id/chain", (req, res) => {
+  res.json(taskService.getTaskChain(requireIdParam(req)));
+});
+
 taskRouter.post(
   "/:id/start",
   asyncHandler(async (req, res) => {

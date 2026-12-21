@@ -2,6 +2,7 @@ import type { Tone } from "@/components/badge";
 import { securityReviewLevelOf } from "./types";
 import type {
   AgentName,
+  ManagedFollowUpChain,
   ReviewIssueSeverity,
   StepAction,
   StepStatus,
@@ -146,8 +147,10 @@ export function taskActivityPhrase(task: Task | TaskListItem): string {
  */
 export type AttentionReason =
   | "EXECUTION_FAILED"
+  | "MANAGED_IN_PROGRESS"
   | "SECURITY_CRITICAL"
   | "SECURITY_HIGH"
+  | "MANAGED_DECISION_REQUIRED"
   | "REVIEW_LOOP_EXCEEDED"
   | "REQUIREMENT_CLARIFICATION"
   | "REVIEW_FAILED"
@@ -161,15 +164,53 @@ export const ATTENTION_REASON_LABEL: Record<AttentionReason, string> = {
   // Issue category a Security-conscious reader of the AI handoff copy sees.
   SECURITY_CRITICAL: "Security Critical",
   SECURITY_HIGH: "Security High",
+  MANAGED_IN_PROGRESS: "자동 후속 진행 중",
+  MANAGED_DECISION_REQUIRED: "판단 필요",
   REVIEW_LOOP_EXCEEDED: "자동 수정 한도 초과",
   REQUIREMENT_CLARIFICATION: "요구사항 확인 필요",
   REVIEW_FAILED: "리뷰 실행 실패",
   REVIEW_NEEDS_FIX: "리뷰 수정 필요",
 };
 
-export function attentionReasonOf(task: Task | TaskListItem): AttentionReason | null {
+/**
+ * 화면이 들고 있는 Task 사본이 낡았는지 비교하는 값. 상태와, 서버가 실행이 끝난 뒤에도
+ * 바꿀 수 있는 것(체인 상태, 자동 완료 근거)만 담는다 — 상세 화면의 사본과 목록의 사본이
+ * 이 값에서 어긋나면 한쪽이 최신이 아니다.
+ */
+export function taskSyncSignature(task: Task | TaskListItem): string {
+  return [
+    task.status,
+    task.managedFollowUp?.chain?.updatedAt ?? "",
+    task.managedResolution?.resolvedAt ?? "",
+  ].join("|");
+}
+
+/**
+ * 이 Task가 속한 관리형 후속 작업 체인. 체인 상태는 최초 Task 한 곳에만 저장되므로
+ * 후속 Task는 이미 받아 둔 목록에서 최초 Task를 찾아 읽는다 — 별도 요청은 없다.
+ */
+export function managedChainOf(
+  task: Task | TaskListItem,
+  tasks: TaskListItem[],
+): ManagedFollowUpChain | null {
+  const link = task.managedFollowUp;
+  if (!link) return null;
+  // 목록이 먼저다: 상세 화면의 Task는 자기 상태가 바뀔 때만 다시 받아 오므로, 후속 Task가
+  // 진행되는 동안 최초 Task에 실려 있던 체인 상태는 낡은 값일 수 있다.
+  return tasks.find((t) => t.id === link.rootTaskId)?.managedFollowUp?.chain ?? link.chain ?? null;
+}
+
+export function attentionReasonOf(
+  task: Task | TaskListItem,
+  chain: ManagedFollowUpChain | null = null,
+): AttentionReason | null {
   if (task.status === "FAILED") return "EXECUTION_FAILED";
   if (task.status !== "WARNING") return null;
+
+  // 서버가 이 WARNING의 후속 수정을 이어 가는 중이다. 사람이 할 일이 아직 없으므로
+  // 다른 사유보다 먼저 답한다 — 보안·모호함 같은 중단 사유가 있었다면 체인은 이미
+  // STOPPED이고 이 분기에 오지 않는다.
+  if (chain?.status === "ACTIVE") return "MANAGED_IN_PROGRESS";
 
   const reviewSteps = task.workflow.steps.filter((s) => s.action === "review");
 
@@ -185,6 +226,17 @@ export function attentionReasonOf(task: Task | TaskListItem): AttentionReason | 
   const securityLevel = securityReviewLevelOf(issues);
   if (securityLevel === "critical") return "SECURITY_CRITICAL";
   if (securityLevel === "high") return "SECURITY_HIGH";
+
+  // 체인이 멈춘 이유는 최초 Task와, 체인을 멈추게 한 마지막 Task에 보여 준다. 마지막
+  // Task는 리뷰가 생략됐거나 서버가 그 PASS를 믿지 못해 WARNING으로 돌려놓은 것일 수
+  // 있어, 자기 리뷰 결과만으로는 왜 확인이 필요한지 설명되지 않는다. 그 사이의 후속
+  // Task는 자기 리뷰 결과에서 나오는 아래 사유를 그대로 쓴다.
+  if (
+    chain?.status === "STOPPED" &&
+    (task.managedFollowUp?.iteration === 0 || chain.taskIds.at(-1) === task.id)
+  ) {
+    return "MANAGED_DECISION_REQUIRED";
+  }
 
   // Set once, authoritatively, by the server's own Auto Fix orchestrator when
   // this WARNING Task's chain has already used up Settings.maxReviewLoops

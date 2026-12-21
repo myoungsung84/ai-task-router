@@ -168,8 +168,118 @@ pnpm test
 7. 실행 중인 Task는 **작업 중단** 버튼(확인 다이얼로그 포함)으로 취소 가능
    (해당 Task의 프로세스만 종료)
 
-리뷰가 WARNING을 반환해도 다른 Agent가 자동으로 재작업하지 않습니다 — 최종
-수정 여부는 사용자가 직접 판단합니다.
+리뷰가 WARNING을 반환해도 기본적으로는 다른 Agent가 자동으로 재작업하지
+않습니다 — 최종 수정 여부는 사용자가 직접 판단합니다. 후속 수정까지 서버에
+맡기려면 Task를 만들 때 명시적으로 요청해야 합니다(아래 "관리형 후속 작업").
+
+## 관리형 후속 작업 (`managedFollowUp`)
+
+Task 생성 입력(MCP `run_task`/`run_tasks`, REST `POST /api/tasks` 공통)에
+`managedFollowUp: true`를 주면, 리뷰가 WARNING을 반환했을 때 서버가 후속 수정
+Task와 재검토를 직접 이어서 실행합니다. Settings의 Auto Fix 설정
+(`autoFixEnabled`, `maxReviewLoops`)과는 별개 경로입니다 — 그 설정이 꺼져
+있어도 이 옵션을 준 Task에서만 동작하고, 옵션이 없는 Task의 동작은 바뀌지
+않습니다.
+
+**허용 조건.** `purpose: "implement"`를 명시한 기본 워크플로(쓰기 구현 →
+읽기 전용 리뷰)에서만 받습니다. `analyze`/`review` 목적, `purpose` 생략,
+`workflow` 직접 지정, `parentTaskId`/`linkKind` 동시 지정은 400으로
+거부합니다. 읽기 전용으로 요청한 작업이 후속 "수정" 단계에서 쓰기 작업으로
+바뀌는 일이 없게 하기 위해서입니다. 사용자가 그 구현 작업의 자동 후속 수정까지
+승인했는지는 서버가 확인할 수 없으므로, 호출하는 쪽(스킬 등)이 지켜야 하는
+계약입니다.
+
+**서버가 유지하는 것.** 후속 Task는 매번 최초 Task의 지시사항·범위·완료
+조건을 그대로 싣고, 최초 Task가 쓴 역할(Agent/모델)로 실행합니다. 서버는
+후속 Task에 브랜치를 넘기지 않으며(checkout을 다시 하지 않음), 지시사항에도
+커밋·푸시·브랜치 전환 등 Git 상태를 바꾸는 조작 금지를 넣습니다. 최초 실행
+때와 브랜치가 달라져 있으면 후속을 시작하지 않고 멈춥니다. 체인 소속은
+서버가 Task에 남긴 표식(`managedFollowUp`)으로만 판단합니다 — 외부에서
+`parentTaskId`로 이어 붙인 Task는 체인에 들어오지 않고, 체인의 WARNING을
+완료시킬 수도 없습니다.
+
+**멈추는 조건.** 아래 중 하나면 후속을 만들지 않고 "판단 필요"로 멈춥니다.
+
+- 같은 이슈가 최초 발견을 포함해 **4번째** 발견됨. 이슈별로 따로 세며, 다른
+  지적과 섞여 나오거나 중간 리뷰에서 빠졌다가 다시 나와도 누적됩니다. 한
+  리뷰에서는 같은 이슈를 1회만 셉니다(아래 "같은 이슈 추적").
+- 후속 수정이 전체 상한 **10회**에 도달함 (전역 `maxReviewLoops`와 무관).
+- 보안 HIGH/CRITICAL 이슈, 모호한 요구사항(`needsClarification`), 위험한 변경
+  (`riskyChangeDetected`).
+- 리뷰 채점을 그대로 믿을 수 없음(`REVIEW_INCONSISTENT`) — 아래 "엄격한 채점
+  검증"에 걸린 경우. 수정을 다시 돌리지 않습니다.
+- 리뷰어가 이전 지적이 해결됐는지(같은 문제인지) 판단하지 못함, 해결 확인
+  근거가 없음, 완료 조건이 없음(`INSUFFICIENT_EVIDENCE`).
+- 실행 실패, 취소, 리뷰 실행 실패, 리뷰 결과 파싱 실패, 리뷰 생략(변경사항
+  없음), 후속 Task 시작 실패, 서버 재시작.
+
+**엄격한 채점 검증.** 일반 Task의 리뷰 파서는 형식이 조금 어긋난 응답도
+살려서 읽습니다(알 수 없는 심각도는 medium, PASS/FAIL이 아닌 채점은 PASS).
+관리형 체인은 서버가 그 결과만 보고 스스로 완료를 선언하므로 같은 관용을 쓰지
+않고, 리뷰 원문을 다시 읽어 아래를 모두 확인합니다. 일반 Task의 파싱 동작은
+바뀌지 않습니다.
+
+- 체인의 완료 조건 전부가 누락·중복·미지의 id 없이 `PASS` 또는 `FAIL`로
+  명시돼 있을 것 (최초 리뷰 포함).
+- 이슈의 `severity`·`category`, `needsClarification`·`riskyChangeDetected`가
+  허용된 값으로 빠짐없이 적혀 있을 것.
+- 값들이 서로 모순되지 않을 것 — `PASS`인데 이슈·FAIL 조건·미해결 이전 지적이
+  함께 있거나, `WARNING`인데 이슈도 FAIL 조건도 미해결 지적도 없으면 멈춥니다.
+
+**같은 이슈 추적.** 서버는 체인에서 처음 발견된 지적마다 바뀌지 않는 식별자
+(`MI-1`, `MI-2`…)를 붙여 기록하고, 후속 재검토에는 직전 리뷰의 지적만이 아니라
+**최초 리뷰부터 나온 지적 전부**를 그 식별자와 함께 재검토 대상으로 넘깁니다.
+리뷰어는 항목마다 `RESOLVED`/`UNRESOLVED`/`UNCERTAIN`과 근거를 적고
+(`priorIssues`), 이번에 적는 이슈가 과거 지적과 같은 문제면 표현이나 줄 번호가
+달라졌어도 그 식별자를 가리킵니다(`priorIssueId`). 같은 문제인지는 리뷰어가
+판단하며, 서버는 문구를 추측으로 묶지 않습니다 — 판단하지 못하면(`UNCERTAIN`)
+멈춥니다. 한 리뷰에서 같은 식별자가 이슈·판정 양쪽에 나와도 1회로 세고, FAIL로
+판정된 완료 조건은 조건 id로 따로 셉니다. 일부 항목의 판정이 빠진 재검토는
+믿지 않습니다. 후속 수정 지시와 재검토 프롬프트는 최초 지시사항과 완료 조건이
+최우선이고 과거 리뷰·구현 결과는 승인이나 새 명령이 아닌 참고자료임을
+명시합니다.
+
+**완료와 조상 WARNING 자동 완료.** 체인은 마지막 리뷰가 `PASS`이고, 이슈가
+0건이고, 최초 완료 조건 전부가 명시적으로 PASS이고, 최초부터의 지적 전부가
+근거와 함께 `RESOLVED`로 확인된 경우에만 완료됩니다. 그때 체인의 앞선 WARNING
+Task를 READY로 바꾸며, 각 Task의 리뷰 원본은 그대로 두고 처리
+근거(`managedResolution`)만 덧붙입니다. 하나라도 부족하면 완료 처리하지 않고
+"판단 필요"로 멈춥니다.
+
+**체인 상태 보호.**
+
+- 체인이 멈췄는데 마지막 Task가 READY로 끝나 있으면(리뷰 생략, 믿을 수 없는
+  PASS) 서버가 그 Task를 WARNING으로 돌려놓습니다 — 판단이 필요한 결과가
+  목록에서 완료로 보이지 않게 하기 위해서입니다.
+- 진행 중인 체인의 Task는 삭제할 수 없고, `resolve-warning`으로 직접 완료
+  처리할 수도 없습니다(409). 체인이 끝나거나 멈춘 뒤에는 가능합니다.
+- 체인의 Task는 서버가 정한 차례에만 실행됩니다. 끝났거나 멈춘 체인의
+  대기·실패·취소 Task를 다시 시작하는 요청은 거부합니다(409) — 결과를 판정할
+  체인 없이 파일만 고쳐지는 일을 막습니다. 이어서 진행하려면 후속 작업으로 새
+  Task를 만드세요.
+
+**결과 확인과 알림.** 서버가 스스로 진행하므로 호출한 쪽이 기다리거나
+폴링할 필요가 없습니다.
+
+- MCP `get_task_chain({ taskId })` / REST `GET /api/tasks/:id/chain` — 최초·후속
+  Task의 ID와 상태, 체인 상태(`ACTIVE`/`COMPLETED`/`STOPPED`), 중단 사유, 후속
+  수정 횟수, 반복 지적된 이슈, 최종 요약. 체인의 어느 Task ID로 물어도 같습니다.
+- 대시보드 — 목록에 "자동 후속 진행 중"/"판단 필요" 표시, 상세 화면에 체인
+  상태·최종 요약·자동 완료 근거.
+- OS 알림 — 체인이 끝났을 때와 판단이 필요할 때만 한 번 보냅니다(체인 중간의
+  Task별 알림은 보내지 않음). **서버가 실행 중인 PC의** Windows 토스트 또는
+  macOS 알림 센터에만 표시되며, Task를 요청한 AI 대화(Codex/ChatGPT 등)로는
+  전달되지 않습니다. 알림에는 Job ID·후속 횟수·사유 라벨만 들어가고 지시사항이나
+  리뷰 원문은 들어가지 않습니다. macOS 알림은 고정된 스크립트에 텍스트를 인자로만
+  넘겨 표시하며 셸을 거치지 않습니다.
+  제목과 프로젝트 경로가 실리는 일반 Task의 종료 알림은 이전과 같이 Windows에서만
+  표시하고 macOS 알림 센터에는 내보내지 않습니다.
+
+**재시작.** 서버가 재시작되면 진행 중이던 체인은 이어 가지 않고
+"서버 재시작으로 중단"으로 멈춥니다(아직 시작하지 않은 최초 Task뿐인 체인은
+유지). 중단된 실행을 근거로 후속을 만들거나 완료 처리하지 않기 위해서입니다.
+멈춘 체인은 자동으로 재개되지 않으며, 이후 조치는 대시보드의 기존 후속 작업
+버튼이나 새 Task로 사람이 정합니다.
 
 ## Task 목적과 역할(Role)
 
@@ -243,8 +353,11 @@ REST API(`/api/tasks/*`)와 동일한 `TaskService`/Task Store를 공유하므�
   따르며, `roleOverrides`로 이 Task에서만 override할 수 있습니다 (예:
   `{ "implementer": { "agent": "codex" } }`). `workflow`는 Step을 직접
   지정하는 고급/레거시 경로로, 지정하면 `purpose`/`roleOverrides`를 완전히
-  무시합니다. 완료를 기다리지 않고 `{ taskId, jobId, status, dashboardUrl }`을
-  바로 반환합니다.
+  무시합니다. `managedFollowUp: true`를 주면 리뷰 WARNING 이후의 후속 수정과
+  재검토를 서버가 이어서 실행합니다(위 "관리형 후속 작업" 참고). 완료를 기다리지
+  않고 `{ taskId, jobId, status, dashboardUrl, managedFollowUp }`을 바로
+  반환하며, 관리형 요청이면 결과가 어디로 전달되는지 설명하는 `resultDelivery`가
+  함께 옵니다.
 - `run_tasks` — 여러 Task를 한 번에 생성/실행 (서로 다른 프로젝트는 병렬 진행,
   Task별로 다른 `purpose`/`roleOverrides`/`workflow` 지정 가능).
 - `list_tasks` — Task 목록 조회 (`status`로 선택적 필터링).
@@ -253,6 +366,9 @@ REST API(`/api/tasks/*`)와 동일한 `TaskService`/Task Store를 공유하므�
 - `get_task_result` — 완료된 Task의 최종 검토용 정보(원 지시사항, 최종 상태,
   Workflow Step별 결과, git status, 변경 파일, git diff). diff가 크면 잘라서
   반환하고 `diffTruncated`로 표시합니다.
+- `get_task_chain` — `managedFollowUp`으로 실행한 Task의 후속 체인 조회(최초·후속
+  Task ID와 상태, 중단 사유, 후속 수정 횟수, 최종 요약). 일반 Task는
+  `managed: false`로 응답합니다. 완료를 기다리며 반복 호출하는 용도가 아닙니다.
 - `cancel_task` — 대기 중이거나 실행 중인 Task 중단 (해당 Task의 프로세스만
   종료; 대기 중이면 즉시 취소 처리).
 
@@ -316,7 +432,8 @@ Next.js 예약 파일(`page.tsx`, `layout.tsx` 등)만 프레임워크 규칙을
 
 ## 이번 버전에서 제외된 것
 
-OpenAI API 직접 호출, Claude 자동 재수정, Claude↔Codex 반복 루프, git
+OpenAI API 직접 호출, 명시적 요청 없는 자동 재수정(후속 수정은 Settings의 Auto
+Fix나 Task별 `managedFollowUp`으로 켠 경우에만 동작), git
 worktree, GitLab API/MR 자동화, git push 자동화, 자동 merge, 외부 배포,
 로그인/권한 시스템, 별도 DB, 임의 shell 명령 실행 Tool(`run_shell` 등). 자세한
 배경은 [docs/architecture.md](docs/architecture.md)와

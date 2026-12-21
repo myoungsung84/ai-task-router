@@ -11,11 +11,13 @@ import type {
 import { taskStore } from "./task-store";
 import { taskEventBus } from "../stream/event-bus";
 import { prepareGitState, GitError, getChangedFiles } from "../git/git-manager";
-import { runWorkflowStep } from "../runners/agent-runner";
+import { workflowStepRunner } from "../runners/agent-runner";
 import { parseAcceptanceCriteriaDefinitions } from "../runners/review-prompt";
 import { notifier } from "../notifications/notifier";
 import { generateHistoryForTask } from "../history/history-service";
 import { evaluateAndMaybeAutoFix } from "./auto-fix-service";
+import { managedReviewContextOf } from "./managed-follow-up";
+import { isInActiveManagedChain, settleManagedTask } from "./managed-follow-up-service";
 
 interface ActiveRun {
   projectPathKey: string;
@@ -112,7 +114,9 @@ async function finalizeTerminal(
     ...extra,
   });
   if (!updated) return;
-  notifyTerminal(updated);
+  // 관리형 체인의 중간 결과는 알리지 않는다. 체인이 끝나거나 멈출 때
+  // managed-follow-up-service가 한 번만 알린다.
+  if (!isInActiveManagedChain(taskId)) notifyTerminal(updated);
   void generateHistoryForTask(updated).catch((err) => {
     console.error(`[task-executor] ${taskId} history 생성 실패:`, err);
   });
@@ -245,7 +249,7 @@ export async function executeTask(taskId: string, projectPathKey: string): Promi
         ),
       );
 
-      const { handle, result } = runWorkflowStep(
+      const { handle, result } = workflowStepRunner.run(
         step,
         task.instruction,
         task.title,
@@ -255,6 +259,11 @@ export async function executeTask(taskId: string, projectPathKey: string): Promi
           emitLog(taskId, makeLog(agentLabel[step.agent] ?? "system", line.stream, line.text)),
         current.acceptanceCriteria,
         step.action === "review" ? implementationReportBefore(steps, step.id) : null,
+        // 관리형 후속 Task의 재검토에만 값이 있다: 최초 리뷰부터의 지적 전부를 식별자와 함께
+        // 다시 확인하게 한다. 일반 Task와 최초 Task는 null이라 프롬프트가 이전과 같다.
+        step.action === "review"
+          ? managedReviewContextOf(current, (id) => taskStore.get(id))
+          : null,
       );
       run.cancel = handle.cancel;
 
@@ -369,6 +378,9 @@ export async function executeTask(taskId: string, projectPathKey: string): Promi
   } finally {
     activeRuns.delete(taskId);
     taskEventBus.publish(taskId, { type: "end" });
+    // `activeRuns`에서 빠진 뒤여야 후속 Task가 같은 프로젝트에서 바로 시작할 수 있다.
+    // 취소 경로는 finalizeTerminal을 거치지 않으므로 여기 한 곳에서 부른다.
+    void settleManagedTask(taskId);
   }
 }
 

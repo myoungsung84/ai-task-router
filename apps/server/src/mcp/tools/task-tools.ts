@@ -38,8 +38,19 @@ function messageOf(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+/**
+ * 관리형 후속 작업의 결과가 어디로 전달되는지. 호출한 AI 대화로 서버가 먼저 알려 주는
+ * 경로는 없다 — 그렇게 가정하고 기다리지 않도록 응답에 그대로 싣는다.
+ */
+const MANAGED_RESULT_DELIVERY =
+  "서버가 후속 수정·재검토를 끝까지 이어서 실행한다. 중간 결과는 알리지 않고, 최종 완료 또는 " +
+  "판단 필요 시에만 서버가 실행 중인 PC의 OS 알림(Windows/macOS)과 대시보드에 표시한다. 이 " +
+  "대화로는 자동 전달되지 않으므로 대기하거나 폴링하지 말고, 사용자가 결과를 물을 때 " +
+  "get_task_chain을 한 번 호출하라.";
+
 /** Task 생성 + 즉시 시작. Claude/Codex 완료를 기다리지 않고 바로 반환한다. */
 async function createAndStartTask(spec: TaskSpec) {
+  const managed = spec.managedFollowUp === true;
   const task = taskService.createTask({
     title: spec.title,
     projectPath: spec.projectPath,
@@ -49,7 +60,21 @@ async function createAndStartTask(spec: TaskSpec) {
     purpose: spec.purpose,
     roleOverrides: spec.roleOverrides ?? null,
     workflow: spec.workflow ?? null,
+    // 관리형 요청에서만 추가로 넘긴다: 완료 조건은 체인 전체가 같은 기준으로 채점되도록,
+    // parentTaskId/linkKind는 서버가 함께 지정된 요청을 거부할 수 있도록. 일반 요청의
+    // 전달 필드는 이전과 같다.
+    ...(managed
+      ? {
+          managedFollowUp: true,
+          acceptanceCriteria: spec.acceptanceCriteria ?? null,
+          parentTaskId: spec.parentTaskId ?? null,
+          linkKind: spec.linkKind ?? null,
+        }
+      : {}),
   });
+  const managedFields = managed
+    ? { managedFollowUp: true, resultDelivery: MANAGED_RESULT_DELIVERY }
+    : { managedFollowUp: false };
 
   try {
     // startTask kicks off TaskExecutor asynchronously (fire-and-forget under
@@ -61,6 +86,7 @@ async function createAndStartTask(spec: TaskSpec) {
       jobId: started.jobId,
       status: started.status,
       dashboardUrl: dashboardTaskUrl(started),
+      ...managedFields,
     };
   } catch (err) {
     // Task exists but couldn't be started (e.g. same-project already busy).
@@ -70,6 +96,7 @@ async function createAndStartTask(spec: TaskSpec) {
       jobId: task.jobId,
       status: task.status,
       dashboardUrl: dashboardTaskUrl(task),
+      ...managedFields,
       warning: err instanceof TaskServiceError ? err.message : messageOf(err),
     };
   }
@@ -85,7 +112,12 @@ export function registerTaskTools(server: McpServer): void {
         "반환한다. title을 생략하면 instruction으로부터 자동 생성된다. purpose(implement/analyze/review)로 " +
         "이 Task의 목적을 명시하라 — 생략하면 implement로 처리된다. 실제 Agent/모델은 Settings의 " +
         "역할별(구현/분석/리뷰) 기본값을 따르며, roleOverrides로 이 Task에서만 override할 수 있다. " +
-        "workflow는 Step을 직접 지정하는 고급/레거시 경로로, 지정하면 purpose/roleOverrides를 무시한다.",
+        "workflow는 Step을 직접 지정하는 고급/레거시 경로로, 지정하면 purpose/roleOverrides를 무시한다. " +
+        "managedFollowUp: true를 지정하면(purpose가 implement인 Task만 가능) 리뷰 WARNING 이후의 후속 " +
+        "수정·재검토를 서버가 직접 이어서 실행한다 — 최초 지시·범위·완료 조건·역할은 서버가 유지하고, " +
+        "같은 이슈가 4번째 발견되거나 후속 수정이 10회에 이르거나 보안 HIGH/CRITICAL·모호한 요구사항·" +
+        "위험한 변경·실패·취소·믿을 수 없는 리뷰 채점이 나오면 멈춘다. 결과는 이 대화로 자동 전달되지 않는다. 기다리거나 " +
+        "폴링하지 말고 사용자가 물을 때 get_task_chain을 호출하라.",
       inputSchema: taskSpecShape,
     },
     async (args) => {
@@ -102,7 +134,7 @@ export function registerTaskTools(server: McpServer): void {
     {
       title: "Run Tasks",
       description:
-        "여러 Task를 한 번에 생성하고 즉시 실행한다. 서로 다른 프로젝트는 병렬로 실행된다. 각 Task 완료를 기다리지 않고 taskId/jobId 목록을 즉시 반환한다.",
+        "여러 Task를 한 번에 생성하고 즉시 실행한다. 서로 다른 프로젝트는 병렬로 실행된다. 각 Task 완료를 기다리지 않고 taskId/jobId 목록을 즉시 반환한다. Task별로 managedFollowUp: true를 지정할 수 있으며 조건과 동작은 run_task와 같다.",
       inputSchema: {
         tasks: z.array(z.object(taskSpecShape)).min(1).describe("실행할 Task 목록"),
       },
@@ -209,6 +241,33 @@ export function registerTaskTools(server: McpServer): void {
         diffError,
         dashboardUrl: dashboardTaskUrl(task),
       });
+    },
+  );
+
+  server.registerTool(
+    "get_task_chain",
+    {
+      title: "Get Task Chain",
+      description:
+        "managedFollowUp으로 실행한 Task의 후속 체인을 조회한다: 최초/후속 Task의 ID와 상태, 체인 " +
+        "상태(ACTIVE/COMPLETED/STOPPED), 판단 필요 여부와 중단 사유, 후속 수정 횟수, 반복 지적된 " +
+        "이슈, 최종 요약. 체인에 속한 어느 Task의 ID로 조회해도 같은 결과를 준다. 일반 Task는 " +
+        "managed: false로 응답한다. 완료를 기다리며 반복 호출하지 마라 — 서버가 스스로 진행한다.",
+      inputSchema: { taskId: z.string().min(1).describe(TASK_ID_DESCRIPTION) },
+    },
+    ({ taskId }) => {
+      try {
+        const chain = taskService.getTaskChain(taskId);
+        return textResult({
+          ...chain,
+          tasks: chain.tasks.map((member) => ({
+            ...member,
+            dashboardUrl: dashboardTaskUrl(member),
+          })),
+        });
+      } catch (err) {
+        return errorResult(messageOf(err));
+      }
     },
   );
 

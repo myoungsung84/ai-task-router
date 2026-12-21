@@ -4,7 +4,12 @@ import type { AcceptanceCriterion, StepAction, StepPermission } from "@ai-task-r
 import { config } from "../../config";
 import { safeSpawn, killProcessTree } from "../common/process-utils";
 import { classifyFailure, runFailure, type RunFailureKind } from "../common/run-failure";
-import { REVIEW_OUTPUT_SCHEMA, buildReviewPrompt, parseReviewJson } from "../review-prompt";
+import {
+  buildReviewPrompt,
+  parseReviewJson,
+  reviewOutputSchemaFor,
+  type ManagedReviewContext,
+} from "../review-prompt";
 import type { AgentRunHandle, AgentRunOutcome, RunnerLogLine } from "../agent-types";
 
 /**
@@ -32,6 +37,7 @@ export function runCodexStep(
   onLog: (line: RunnerLogLine) => void,
   acceptanceCriteria?: AcceptanceCriterion[] | null,
   implementationReport?: string | null,
+  managedReviewContext?: ManagedReviewContext | null,
 ): { handle: AgentRunHandle; result: Promise<AgentRunOutcome> } {
   const sandbox: "read-only" | "workspace-write" =
     permission === "write" ? "workspace-write" : "read-only";
@@ -42,7 +48,11 @@ export function runCodexStep(
   if (action === "review") {
     lastMessagePath = path.join(taskDir, "codex-last-message.json");
     const schemaPath = path.join(taskDir, "codex-output-schema.json");
-    fs.writeFileSync(schemaPath, JSON.stringify(REVIEW_OUTPUT_SCHEMA, null, 2), "utf8");
+    fs.writeFileSync(
+      schemaPath,
+      JSON.stringify(reviewOutputSchemaFor(managedReviewContext), null, 2),
+      "utf8",
+    );
     try {
       fs.unlinkSync(lastMessagePath);
     } catch {
@@ -59,7 +69,13 @@ export function runCodexStep(
 
   const prompt =
     action === "review"
-      ? buildReviewPrompt(taskTitle, instruction, acceptanceCriteria, implementationReport)
+      ? buildReviewPrompt(
+          taskTitle,
+          instruction,
+          acceptanceCriteria,
+          implementationReport,
+          managedReviewContext,
+        )
       : instruction;
   // Codex is installed as a .cmd shim on Windows. A full review prompt can
   // exceed cmd.exe's command-line limit, so pass it through stdin (`-`) rather

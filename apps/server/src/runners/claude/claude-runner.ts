@@ -2,7 +2,7 @@ import type { AcceptanceCriterion, StepAction, StepPermission } from "@ai-task-r
 import { config } from "../../config";
 import { safeSpawn, killProcessTree } from "../common/process-utils";
 import { classifyFailure, runFailure, type RunFailureKind } from "../common/run-failure";
-import { buildReviewPrompt, parseReviewJson } from "../review-prompt";
+import { buildReviewPrompt, parseReviewJson, type ManagedReviewContext } from "../review-prompt";
 import type { AgentRunHandle, AgentRunOutcome, RunnerLogLine } from "../agent-types";
 
 function splitLines(buffer: { partial: string }, chunk: string): string[] {
@@ -51,10 +51,17 @@ export function runClaudeStep(
   onLog: (line: RunnerLogLine) => void,
   acceptanceCriteria?: AcceptanceCriterion[] | null,
   implementationReport?: string | null,
+  managedReviewContext?: ManagedReviewContext | null,
 ): { handle: AgentRunHandle; result: Promise<AgentRunOutcome> } {
   const prompt =
     action === "review"
-      ? buildReviewPrompt(taskTitle, instruction, acceptanceCriteria, implementationReport)
+      ? buildReviewPrompt(
+          taskTitle,
+          instruction,
+          acceptanceCriteria,
+          implementationReport,
+          managedReviewContext,
+        )
       : instruction;
   const permissionMode = permission === "write" ? config.claudePermissionMode : "plan";
 

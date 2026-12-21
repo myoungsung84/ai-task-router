@@ -50,6 +50,9 @@ export type {
   AcceptanceCriterion,
   AcceptanceCriterionResult,
   AutoFixBlockReason,
+  ManagedFollowUpChain,
+  ManagedFollowUpStatus,
+  ManagedFollowUpStopReason,
 } from "@ai-task-router/shared";
 
 export {
@@ -68,4 +71,6 @@ export {
   autoFixBlockReasonOf,
   formatReviewIssuesAsText,
   roleOverridesFromWorkflow,
+  MANAGED_FOLLOW_UP_MAX_ITERATIONS,
+  MANAGED_FOLLOW_UP_STOP_REASON_LABEL,
 } from "@ai-task-router/shared";

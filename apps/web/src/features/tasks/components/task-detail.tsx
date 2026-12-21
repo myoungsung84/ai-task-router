@@ -24,6 +24,7 @@ import { WorkflowTimeline } from "./workflow-timeline";
 import { AgentStrip } from "@/features/agents/components/agent-strip";
 import { TaskActivityLog } from "./task-activity-log";
 import { ReviewPanel } from "./review-panel";
+import { ManagedChainPanel } from "./managed-chain-panel";
 import { TaskDiffView } from "./task-diff-view";
 import { NewTaskModal } from "./new-task-modal";
 import { Button, IconButton } from "@/components/button";
@@ -44,7 +45,9 @@ import {
   SEVERITY_LABEL,
   SEVERITY_TONE,
   attentionReasonOf,
+  managedChainOf,
   taskActivityPhrase,
+  taskSyncSignature,
 } from "../workflow-labels";
 import { taskToCopyText, taskToAiHandoffText } from "../lib/task-copy-text";
 import { buildFollowUpPrefill } from "../lib/follow-up";
@@ -91,7 +94,7 @@ function Section({
 export function TaskDetail({ id }: { id: string }) {
   const router = useRouter();
   const { showToast } = useToast();
-  const { task, connected, notFound, patchTask } = useTask(id);
+  const { task, connected, notFound, patchTask, refetch: refetchTask } = useTask(id);
   const { tasks: allTasks, refresh: refreshTasks } = useTaskList();
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
@@ -135,7 +138,22 @@ export function TaskDetail({ id }: { id: string }) {
 
   // Same "확인 필요 사유" mapper the Task list uses — the Detail hero should
   // never diverge from the list on why this Task needs attention.
-  const attentionReason = task ? attentionReasonOf(task) : null;
+  const managedChain = task ? managedChainOf(task, allTasks) : null;
+  const attentionReason = task ? attentionReasonOf(task, managedChain) : null;
+  const chainActive = managedChain?.status === "ACTIVE";
+
+  // A managed chain changes a Task after its own stream has gone quiet, so
+  // this screen and the polled list can disagree. Both are re-read until they
+  // match; the signatures are strings, so this only fires when one changes.
+  const listedTask = task ? allTasks.find((t) => t.id === task.id) : undefined;
+  const listSignature = listedTask ? taskSyncSignature(listedTask) : null;
+  const detailSignature = task ? taskSyncSignature(task) : null;
+
+  useEffect(() => {
+    if (!listSignature || !detailSignature || listSignature === detailSignature) return;
+    void refetchTask();
+    void refreshTasks();
+  }, [listSignature, detailSignature, refetchTask, refreshTasks]);
 
   // Severity breakdown across every review step's issues — used both to
   // decide whether "검토 후 완료 처리" makes sense and to spell out exactly
@@ -187,6 +205,8 @@ export function TaskDetail({ id }: { id: string }) {
   // a synthetic issue that looks like a normal result here).
   const canCompleteAfterReview = useMemo(() => {
     if (!task || task.status !== "WARNING") return false;
+    // 진행 중인 체인의 WARNING은 서버만 닫는다 (resolveWarning도 거부).
+    if (chainActive) return false;
     const nonReviewFailed = task.workflow.steps.some(
       (s) => s.action !== "review" && s.status === "FAILED",
     );
@@ -196,7 +216,7 @@ export function TaskDetail({ id }: { id: string }) {
     );
     if (ranReviewSteps.length === 0) return false;
     return ranReviewSteps.every((s) => s.status === "SUCCESS" && !!s.result?.review);
-  }, [task]);
+  }, [task, chainActive]);
 
   const reviewSteps = useMemo(
     () => task?.workflow.steps.filter((s) => s.action === "review") ?? [],
@@ -363,7 +383,20 @@ export function TaskDetail({ id }: { id: string }) {
   }
 
   const isQueued = task.status === "QUEUED";
-  const deletable = isTerminalStatus(task.status);
+  // 서버 규칙(managedStartBlockReason, deleteTask)과 같은 기준 — 거부될 동작은 내놓지 않는다.
+  const managedStartBlocked =
+    !!task.managedFollowUp &&
+    !(
+      chainActive &&
+      isQueued &&
+      managedChain.taskIds.at(-1) === task.id &&
+      !managedChain.evaluatedTaskIds.includes(task.id)
+    );
+  const managedRestartHint =
+    managedStartBlocked && !chainActive && RESTARTABLE.has(task.status)
+      ? "자동 후속 체인이 끝났거나 멈춘 작업은 다시 실행할 수 없습니다. 이어서 진행하려면 새 작업을 만드세요."
+      : null;
+  const deletable = isTerminalStatus(task.status) && !chainActive;
   const followUpPrefill = followUpKind ? buildFollowUpPrefill(task, followUpKind) : undefined;
   const agents = Array.from(new Set(task.workflow.steps.map((s) => s.agent)));
   const instructionLong = task.instruction.length > INSTRUCTION_COLLAPSE_LENGTH;
@@ -451,7 +484,7 @@ export function TaskDetail({ id }: { id: string }) {
           />
         </div>
         <div className="flex shrink-0 items-center gap-2">
-          {isQueued ? (
+          {managedStartBlocked ? null : isQueued ? (
             <Button
               variant="secondary"
               size="sm"
@@ -510,6 +543,10 @@ export function TaskDetail({ id }: { id: string }) {
       */}
       <div className="grid gap-x-8 gap-y-8 lg:grid-cols-[minmax(0,1fr)_16rem]">
         <div className="min-w-0 space-y-8">
+          {managedChain ? (
+            <ManagedChainPanel task={task} chain={managedChain} tasks={allTasks} />
+          ) : null}
+
           {/* Key result — never gated behind a tab click. */}
           {task.status === "WARNING" ? (
             <Alert
@@ -531,7 +568,11 @@ export function TaskDetail({ id }: { id: string }) {
                       ? `${ATTENTION_REASON_LABEL.REVIEW_LOOP_EXCEEDED} — 자동 수정이 더 진행되지 않습니다`
                       : attentionReason === "REQUIREMENT_CLARIFICATION"
                         ? `${ATTENTION_REASON_LABEL.REQUIREMENT_CLARIFICATION} — 사람의 판단이 필요합니다`
-                        : `${ATTENTION_REASON_LABEL.REVIEW_NEEDS_FIX} ${warningIssueCount}건`
+                        : attentionReason === "MANAGED_IN_PROGRESS"
+                          ? `검토 지적 ${warningIssueCount}건 — 서버가 후속 수정을 진행 중입니다`
+                          : attentionReason === "MANAGED_DECISION_REQUIRED"
+                            ? `${ATTENTION_REASON_LABEL.MANAGED_DECISION_REQUIRED} — 자동 후속이 멈췄습니다`
+                            : `${ATTENTION_REASON_LABEL.REVIEW_NEEDS_FIX} ${warningIssueCount}건`
               }
               actions={
                 <>
@@ -539,25 +580,29 @@ export function TaskDetail({ id }: { id: string }) {
                   <Button variant="outline" size="sm" onClick={() => setDetailTab("review")}>
                     리뷰 전체 보기
                   </Button>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    onClick={() => setFollowUpKind("fix_and_rereview")}
-                  >
-                    수정 후 재검토
-                  </Button>
-                  {reviewSteps.length > 0 ? (
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      onClick={() => setFollowUpKind("review_only")}
-                    >
-                      재검토만 실행
-                    </Button>
-                  ) : null}
-                  <Button variant="outline" size="sm" onClick={() => setFollowUpKind("rerun")}>
-                    원본 다시 실행
-                  </Button>
+                  {chainActive ? null : (
+                    <>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={() => setFollowUpKind("fix_and_rereview")}
+                      >
+                        수정 후 재검토
+                      </Button>
+                      {reviewSteps.length > 0 ? (
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          onClick={() => setFollowUpKind("review_only")}
+                        >
+                          재검토만 실행
+                        </Button>
+                      ) : null}
+                      <Button variant="outline" size="sm" onClick={() => setFollowUpKind("rerun")}>
+                        원본 다시 실행
+                      </Button>
+                    </>
+                  )}
                 </>
               }
             >
@@ -581,6 +626,8 @@ export function TaskDetail({ id }: { id: string }) {
                     <li className="text-fg-muted">외 {warningIssueCount - topIssues.length}건</li>
                   ) : null}
                 </ul>
+              ) : attentionReason === "MANAGED_DECISION_REQUIRED" ? (
+                "자동 후속이 이 결과를 완료로 확인하지 못했습니다. 위 중단 사유를 확인한 뒤 어떻게 이어 갈지 정하세요."
               ) : (
                 "리뷰 단계 실행 자체가 실패했습니다. 로그를 확인하거나 다시 실행하세요."
               )}
@@ -594,18 +641,23 @@ export function TaskDetail({ id }: { id: string }) {
               tone="danger"
               title={ATTENTION_REASON_LABEL.EXECUTION_FAILED}
               actions={
-                <Button
-                  variant="outline"
-                  size="sm"
-                  icon={<RotateCcw className="h-3.5 w-3.5" />}
-                  onClick={onStart}
-                >
-                  다시 실행
-                </Button>
+                managedStartBlocked ? undefined : (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    icon={<RotateCcw className="h-3.5 w-3.5" />}
+                    onClick={onStart}
+                  >
+                    다시 실행
+                  </Button>
+                )
               }
             >
               {task.error ?? "로그를 확인하세요."}
+              {managedRestartHint ? <p className="mt-2">{managedRestartHint}</p> : null}
             </Alert>
+          ) : managedRestartHint ? (
+            <Alert tone="neutral">{managedRestartHint}</Alert>
           ) : null}
 
           {task.gitInfo?.hadUncommittedChangesBeforeStart ? (

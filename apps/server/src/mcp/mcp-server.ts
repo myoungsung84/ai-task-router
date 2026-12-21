@@ -10,6 +10,7 @@ export const MCP_TOOL_NAMES = [
   "list_tasks",
   "get_task",
   "get_task_result",
+  "get_task_chain",
   "cancel_task",
 ] as const;
 

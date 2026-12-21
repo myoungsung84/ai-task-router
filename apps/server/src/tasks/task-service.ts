@@ -2,7 +2,9 @@ import { v4 as uuid } from "uuid";
 import type {
   CreateTaskInput,
   LogEntry,
+  ManagedFollowUpLink,
   Task,
+  TaskChainView,
   TaskDiff,
   TaskListItem,
   WorkflowSpec,
@@ -22,6 +24,12 @@ import { buildWorkflowFromSpec } from "./workflow-builder";
 import { settingsService } from "../settings/settings-service";
 import { taskEventBus } from "../stream/event-bus";
 import { parseReviewJson } from "../runners/review-prompt";
+import { buildTaskChainView, createManagedChain } from "./managed-follow-up";
+import {
+  isInActiveManagedChain,
+  managedStartBlockReason,
+  settleManagedTask,
+} from "./managed-follow-up-service";
 
 export class TaskServiceError extends Error {
   statusCode: number;
@@ -43,7 +51,7 @@ function requireTask(identifier: string): Task {
 }
 
 /** Appends a system-source log line and publishes it over SSE — the same shape task-executor.ts's own emitLog produces, for actions (cancel-while-QUEUED, resolve-warning) that happen outside the executor. */
-function emitSystemLog(taskId: string, text: string): void {
+export function emitSystemLog(taskId: string, text: string): void {
   const log: LogEntry = {
     id: uuid(),
     source: "system",
@@ -55,6 +63,69 @@ function emitSystemLog(taskId: string, text: string): void {
   taskEventBus.publish(taskId, { type: "log", log });
 }
 
+/** 서버가 직접 만드는 Task에만 붙는 값. REST/MCP 입력 스키마에는 없어 외부에서 지정할 수 없다. */
+export interface InternalTaskOptions {
+  /** 관리형 체인의 후속 수정 Task임을 표시한다. */
+  managedLink?: { rootTaskId: string; iteration: number };
+}
+
+/**
+ * `managedFollowUp` 요청은 쓰기 구현 뒤에 읽기 전용 리뷰가 따라오는 기본 implement
+ * 워크플로에서만 받는다. 분석·리뷰 목적이나 직접 지정한 workflow에 허용하면 읽기 전용으로
+ * 요청한 작업이 후속 "수정" 단계에서 쓰기 작업으로 바뀐다. purpose 생략도 거부한다 —
+ * 서버가 자동으로 파일을 고치는 요청이 기본값에 기대어 성립하면 안 된다.
+ */
+function assertManagedFollowUpAllowed(input: CreateTaskInput): void {
+  if (input.workflow) {
+    throw new TaskServiceError(
+      "managedFollowUp은 workflow를 직접 지정한 Task에는 사용할 수 없습니다.",
+    );
+  }
+  if (input.purpose !== "implement") {
+    throw new TaskServiceError(
+      'managedFollowUp은 purpose를 "implement"로 명시한 Task에만 사용할 수 있습니다.',
+    );
+  }
+  if (input.parentTaskId || input.linkKind) {
+    throw new TaskServiceError(
+      "managedFollowUp Task의 후속 연결은 서버가 관리합니다. parentTaskId/linkKind를 함께 지정할 수 없습니다.",
+    );
+  }
+}
+
+/**
+ * 지금 이 Task를 실행으로 넘겨도 되는지. `startTask`가 비동기 확인의 앞뒤에서 한 번씩,
+ * 같은 기준으로 부른다.
+ */
+function assertStartable(task: Task, projectKey: string): void {
+  if (task.status !== "QUEUED" && task.status !== "FAILED" && task.status !== "CANCELLED") {
+    throw new TaskServiceError(`현재 상태(${task.status})에서는 다시 시작할 수 없습니다.`, 409);
+  }
+  const managedBlock = managedStartBlockReason(task);
+  if (managedBlock) throw new TaskServiceError(managedBlock, 409);
+  if (activeRuns.has(task.id) || isProjectPathBusy(projectKey)) {
+    throw new TaskServiceError(
+      "동일한 프로젝트 경로에서 이미 실행 중인 Task가 있습니다. 해당 작업이 끝난 뒤 다시 시도하세요.",
+      409,
+    );
+  }
+}
+
+/**
+ * 체인 소속은 여기서만 생긴다: 명시적으로 요청된 최초 Task이거나, 서버가 직접 만든 후속
+ * Task이거나. 그 밖의 Task는 null이며 저장되는 Task에 필드 자체를 두지 않는다.
+ */
+function managedLinkFor(
+  taskId: string,
+  now: string,
+  input: CreateTaskInput,
+  internal: InternalTaskOptions,
+): ManagedFollowUpLink | null {
+  if (internal.managedLink) return { ...internal.managedLink, chain: null };
+  if (input.managedFollowUp !== true) return null;
+  return { rootTaskId: taskId, iteration: 0, chain: createManagedChain(taskId, now) };
+}
+
 /**
  * Business logic layer. Deliberately framework-agnostic (no req/res here) so
  * both the REST routes and the MCP tools call the exact same functions.
@@ -62,9 +133,10 @@ function emitSystemLog(taskId: string, text: string): void {
  * (e.g. "T-1042") via TaskStore.resolve() — one resolver, no duplication.
  */
 export const taskService = {
-  createTask(input: CreateTaskInput): Task {
+  createTask(input: CreateTaskInput, internal: InternalTaskOptions = {}): Task {
     const instruction = input.instruction?.trim();
     if (!instruction) throw new TaskServiceError("instruction은 필수입니다.");
+    if (input.managedFollowUp === true) assertManagedFollowUpAllowed(input);
 
     // title is optional end-to-end (REST body, MCP run_task/run_tasks) —
     // this is the one place that guarantees every stored Task has a
@@ -101,8 +173,10 @@ export const taskService = {
     }
 
     const now = new Date().toISOString();
+    const id = uuid();
+    const managedFollowUp = managedLinkFor(id, now, input, internal);
     const task: Task = {
-      id: uuid(),
+      id,
       jobId: allocateJobId(),
       title,
       projectPath: validation.normalizedPath,
@@ -121,6 +195,7 @@ export const taskService = {
       linkKind: input.linkKind ?? null,
       acceptanceCriteria: input.acceptanceCriteria ?? null,
       reviewLoopCount: input.reviewLoopCount ?? 0,
+      ...(managedFollowUp ? { managedFollowUp } : {}),
     };
 
     taskStore.create(task);
@@ -129,22 +204,27 @@ export const taskService = {
   },
 
   async startTask(identifier: string): Promise<Task> {
-    const task = requireTask(identifier);
-    if (task.status !== "QUEUED" && task.status !== "FAILED" && task.status !== "CANCELLED") {
-      throw new TaskServiceError(`현재 상태(${task.status})에서는 다시 시작할 수 없습니다.`, 409);
+    const requested = requireTask(identifier);
+    const projectKey = normalizeForCompare(requested.projectPath);
+    assertStartable(requested, projectKey);
+
+    if (!(await isGitRepository(requested.projectPath))) {
+      throw new TaskServiceError(`Git 저장소가 아닙니다: ${requested.projectPath}`, 400);
     }
 
-    const projectKey = normalizeForCompare(task.projectPath);
-    if (isProjectPathBusy(projectKey)) {
+    // 위 await 동안 다른 요청이 끼어들 수 있다: 같은 Task의 중복 시작, 같은 프로젝트의 다른
+    // Task 시작, 이 Task의 취소. 처음 검사한 결과를 믿지 않고 다시 읽어 다시 검사한다.
+    // 여기부터 `executeTask`가 `activeRuns`에 등록할 때까지는 await가 없으므로, 이 재검사를
+    // 통과한 요청 둘이 함께 실행으로 넘어가는 일은 없다.
+    const task = taskStore.get(requested.id);
+    if (!task) throw new TaskServiceError(`Task를 찾을 수 없습니다: ${identifier}`, 404);
+    if (task.status !== requested.status) {
       throw new TaskServiceError(
-        "동일한 프로젝트 경로에서 이미 실행 중인 Task가 있습니다. 해당 작업이 끝난 뒤 다시 시도하세요.",
+        `시작을 준비하는 동안 Task 상태가 ${requested.status}에서 ${task.status}(으)로 바뀌어 시작하지 않았습니다.`,
         409,
       );
     }
-
-    if (!(await isGitRepository(task.projectPath))) {
-      throw new TaskServiceError(`Git 저장소가 아닙니다: ${task.projectPath}`, 400);
-    }
+    assertStartable(task, projectKey);
 
     // Reset any leftover state from a previous FAILED/CANCELLED attempt —
     // steps go back to PENDING so the workflow runs cleanly from Step 1.
@@ -173,6 +253,7 @@ export const taskService = {
         error: err instanceof Error ? err.message : String(err),
         completedAt: new Date().toISOString(),
       });
+      void settleManagedTask(task.id);
     });
 
     return taskStore.get(task.id)!;
@@ -200,6 +281,7 @@ export const taskService = {
           workflow: updated.workflow,
         });
         emitSystemLog(task.id, "대기 중이던 작업을 취소했습니다.");
+        void settleManagedTask(task.id);
       }
       return updated!;
     }
@@ -226,6 +308,12 @@ export const taskService = {
     if (task.status === "QUEUED" || task.status === "RUNNING" || task.status === "REVIEWING") {
       throw new TaskServiceError(
         "대기 중이거나 실행 중인 Task는 바로 삭제할 수 없습니다. 먼저 취소하세요.",
+        409,
+      );
+    }
+    if (isInActiveManagedChain(task.id)) {
+      throw new TaskServiceError(
+        "자동 후속이 진행 중인 체인의 Task는 삭제할 수 없습니다. 체인이 끝난 뒤 삭제하세요.",
         409,
       );
     }
@@ -267,6 +355,14 @@ export const taskService = {
         409,
       );
     }
+    // 진행 중인 체인의 WARNING은 서버가 최종 재리뷰 근거로만 닫는다. 여기서 먼저 닫으면
+    // 체인이 나중에 멈춰도 이 Task는 완료로 남아, 판단이 필요한 결과가 완료처럼 보인다.
+    if (isInActiveManagedChain(task.id)) {
+      throw new TaskServiceError(
+        "자동 후속이 진행 중인 체인의 Task는 직접 완료 처리할 수 없습니다. 체인이 끝나거나 멈춘 뒤 다시 시도하세요.",
+        409,
+      );
+    }
 
     const nonReviewSteps = task.workflow.steps.filter((s) => s.action !== "review");
     if (nonReviewSteps.some((s) => s.status === "FAILED")) {
@@ -289,7 +385,7 @@ export const taskService = {
     const hasUnusableReview = ranReviewSteps.some((s) => {
       if (s.status === "FAILED") return true;
       const raw = s.result?.review?.raw;
-      return !raw || parseReviewJson(raw) === null;
+      return !raw || !parseReviewJson(raw).ok;
     });
     if (hasUnusableReview) {
       throw new TaskServiceError(
@@ -370,6 +466,11 @@ export const taskService = {
       getDiff(task.projectPath),
     ]);
     return { changedFiles, diff };
+  },
+
+  /** 관리형 후속 작업 체인의 현재 상태. 체인의 어느 Task id로 물어도 같은 답을 준다. */
+  getTaskChain(identifier: string): TaskChainView {
+    return buildTaskChainView(requireTask(identifier), (id) => taskStore.get(id));
   },
 
   isBusy(projectPathKey: string): boolean {

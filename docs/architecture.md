@@ -237,9 +237,24 @@ reviewer } }`). `settings-store.ts`'s `readRoles()` additively migrates an
 - `stream/event-bus.ts` + `stream/sse.ts` — one `EventEmitter` per task id;
   the SSE handler sends a full task snapshot first (so a page refresh shows
   history immediately) then forwards live `log`/`status` events.
-- `notifications/notifier.ts` — Windows toast via `node-notifier`, wrapped so
-  a missing/broken notification backend can never crash the pipeline
-  (`Notifier` interface + no-op fallback on non-Windows).
+- `notifications/notifier.ts` — Windows toast via `node-notifier`, macOS
+  Notification Center via `osascript` (fixed script, title/message passed
+  only as `argv`, no shell), wrapped so a missing/broken notification backend
+  can never crash the pipeline (`Notifier` interface + no-op fallback
+  elsewhere). Two channels: `notifier` (per-Task results, carries title and
+  project path — Windows only, as before) and `managedChainNotifier` (chain
+  outcome, Job ID and reason label only — Windows and macOS).
+- `tasks/managed-follow-up.ts` + `tasks/managed-follow-up-service.ts` — the
+  opt-in `managedFollowUp` chain. The first file is pure decision logic
+  (the stable-id issue ledger and per-issue counting, stop conditions,
+  completion evidence, the review context handed to a follow-up's reviewer,
+  the chain view); the second applies a decision to the store
+  (creating/starting the follow-up Task, resolving ancestor WARNINGs,
+  re-opening an unverified READY, refusing untracked restarts, stopping
+  interrupted chains at boot). `tasks/managed-review.ts` is the strict
+  re-read of a review's raw answer that chain decisions are based on; the
+  lenient `parseReviewJson` stays as-is for ordinary Tasks. Chain membership is trusted only
+  from the server-written `Task.managedFollowUp`, never from `parentTaskId`.
 - `mcp/mcp-server.ts` — builds an `McpServer` (from `@modelcontextprotocol/sdk`)
   and registers the task tools. A fresh instance is created per client
   session (cheap — it only wires up handlers).
@@ -248,7 +263,7 @@ reviewer } }`). `settings-store.ts`'s `readRoles()` additively migrates an
   `/mcp` in `server/app.ts`. Handles POST (tool calls / initialize), GET and
   DELETE (session lifecycle) exactly like the SDK's own example server.
 - `mcp/tools/task-tools.ts` — `run_task`, `run_tasks`, `list_tasks`,
-  `get_task`, `get_task_result`, `cancel_task`. Every handler just validates
+  `get_task`, `get_task_result`, `get_task_chain`, `cancel_task`. Every handler just validates
   input (zod, via `task-input.ts`'s `taskSpecShape`) and calls `taskService`;
   none of them spawn Claude/Codex or touch git directly, and none of them
   await task completion — `run_task`/`run_tasks` return as soon as

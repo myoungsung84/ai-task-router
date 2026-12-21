@@ -20,6 +20,25 @@ export function useTask(id: string) {
   const [error, setError] = useState<string | null>(null);
   const esRef = useRef<EventSource | null>(null);
 
+  /**
+   * Re-reads the authoritative Task, keeping the logs the stream has already
+   * delivered. Stable per `id`, so callers can depend on it.
+   *
+   * The stream only speaks when *this* Task's run does something. A managed
+   * follow-up chain keeps changing a Task after its own run has ended — the
+   * root's chain state, a WARNING the server later closes or a READY it
+   * re-opens — so the screen also needs a way to be told "look again" by
+   * whoever notices (the stream's `end`, or the polled list disagreeing).
+   */
+  const refetch = useCallback(async () => {
+    try {
+      const fresh = await tasksApi.get(id);
+      setTask((prev) => (prev && prev.id === fresh.id ? { ...fresh, logs: prev.logs } : prev));
+    } catch {
+      // A failed refresh leaves the last known Task on screen; the next signal retries.
+    }
+  }, [id]);
+
   useEffect(() => {
     let cancelled = false;
     setTask(null);
@@ -68,6 +87,12 @@ export function useTask(id: string) {
               .get(id)
               .then((fresh) => setTask((prev) => (prev ? { ...fresh, logs: prev.logs } : fresh)))
               .catch(() => {});
+          } else if (parsed.type === "end") {
+            // The run is over, but the last `status` refetch above may have
+            // been answered before the final fields (completedAt, the chain's
+            // verdict) were written — read once more now that nothing else
+            // will arrive for this run.
+            void refetch();
           }
         };
       })
@@ -80,7 +105,7 @@ export function useTask(id: string) {
       esRef.current?.close();
       esRef.current = null;
     };
-  }, [id]);
+  }, [id, refetch]);
 
   /**
    * Applies a change the client already knows the server accepted (currently
@@ -93,5 +118,5 @@ export function useTask(id: string) {
     setTask((prev) => (prev ? { ...prev, ...patch } : prev));
   }, []);
 
-  return { task, connected, notFound, error, setError, patchTask };
+  return { task, connected, notFound, error, setError, patchTask, refetch };
 }
