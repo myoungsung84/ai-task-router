@@ -78,6 +78,8 @@ export function WorkflowTimeline({
           const isLast = i === workflow.steps.length - 1;
           const isRunning = step.status === "RUNNING";
           const timing = stepTimingText(step);
+          const model = step.result?.modelObservation;
+          const modelName = model?.used?.join(", ") || model?.requested || "CLI 기본값";
           return (
             <li key={step.id} className="flex gap-3">
               <div className="flex flex-col items-center">
@@ -111,12 +113,8 @@ export function WorkflowTimeline({
                   {step.skipReason === "NO_CHANGES" ? " · 변경 없음" : ""}
                 </p>
                 {timing ? <p className="mono mt-1 text-xs text-fg-faint">{timing}</p> : null}
-                {step.result?.modelObservation ? (
-                  <p className="mt-1 break-all text-xs text-fg-muted">
-                    요청 모델: {step.result.modelObservation.requested ?? "CLI 기본값"}
-                    {" · 실제 사용: "}
-                    {step.result.modelObservation.used?.join(", ") ?? "확인 불가"}
-                  </p>
+                {model ? (
+                  <p className="mt-1 break-all text-xs text-fg-muted">모델: {modelName}</p>
                 ) : null}
                 {step.result?.review ? (
                   <p className="mt-1 text-xs text-fg-muted">
