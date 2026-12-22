@@ -65,6 +65,9 @@ export function runCodexStep(
   // Step-level model (Settings' role config or a per-Task override) wins;
   // CODEX_MODEL is only the fallback for when neither specifies one.
   const effectiveModel = model || config.codexModel;
+  // codex exec --json does not report the served model. The configured
+  // request (including an env fallback) is not proof of what ran.
+  const modelObservation = { requested: effectiveModel || null, used: null };
   if (effectiveModel) args.push("-m", effectiveModel);
 
   const prompt =
@@ -215,6 +218,7 @@ export function runCodexStep(
 
       if (action !== "review") {
         resolve({
+          modelObservation,
           exitCode,
           success,
           cancelled,
@@ -233,14 +237,30 @@ export function runCodexStep(
             text: `CODEX_REVIEW_FAILED(${failure.kind}): ${failure.message} (exitCode=${String(exitCode)})`,
           });
         }
-        resolve({ exitCode, success: false, cancelled, summary, review: null, failure });
+        resolve({
+          modelObservation,
+          exitCode,
+          success: false,
+          cancelled,
+          summary,
+          review: null,
+          failure,
+        });
         return;
       }
 
       const raw = lastMessagePath ? readFileSafe(lastMessagePath) : null;
       const parsed = raw ? parseReviewJson(raw) : null;
       if (parsed?.ok) {
-        resolve({ exitCode, success, cancelled, summary, review: parsed.review, failure: null });
+        resolve({
+          modelObservation,
+          exitCode,
+          success,
+          cancelled,
+          summary,
+          review: parsed.review,
+          failure: null,
+        });
         return;
       }
 
@@ -255,6 +275,7 @@ export function runCodexStep(
         text: `CODEX_REVIEW_UNUSABLE(${failure.kind}): ${failure.message}`,
       });
       resolve({
+        modelObservation,
         exitCode,
         success: false,
         cancelled,

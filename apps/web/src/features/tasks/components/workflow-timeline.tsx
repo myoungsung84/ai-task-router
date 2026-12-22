@@ -111,6 +111,13 @@ export function WorkflowTimeline({
                   {step.skipReason === "NO_CHANGES" ? " · 변경 없음" : ""}
                 </p>
                 {timing ? <p className="mono mt-1 text-xs text-fg-faint">{timing}</p> : null}
+                {step.result?.modelObservation ? (
+                  <p className="mt-1 break-all text-xs text-fg-muted">
+                    요청 모델: {step.result.modelObservation.requested ?? "CLI 기본값"}
+                    {" · 실제 사용: "}
+                    {step.result.modelObservation.used?.join(", ") ?? "확인 불가"}
+                  </p>
+                ) : null}
                 {step.result?.review ? (
                   <p className="mt-1 text-xs text-fg-muted">
                     검토 결과{" "}

@@ -281,6 +281,7 @@ export async function executeTask(taskId: string, projectPathKey: string): Promi
               exitCode: outcome.exitCode,
               success: false,
               summary: outcome.summary,
+              ...(outcome.modelObservation ? { modelObservation: outcome.modelObservation } : {}),
               review: null,
             },
           },
@@ -294,6 +295,7 @@ export async function executeTask(taskId: string, projectPathKey: string): Promi
         exitCode: outcome.exitCode,
         success: outcome.success,
         summary: outcome.summary,
+        ...(outcome.modelObservation ? { modelObservation: outcome.modelObservation } : {}),
         review: outcome.review,
       };
 

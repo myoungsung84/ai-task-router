@@ -65,7 +65,7 @@ export function runClaudeStep(
       : instruction;
   const permissionMode = permission === "write" ? config.claudePermissionMode : "plan";
 
-  const args = ["-p", prompt];
+  const args = ["-p", prompt, "--output-format", "stream-json", "--verbose"];
   if (permissionMode) args.push("--permission-mode", permissionMode);
   if (model) args.push("--model", model);
   const child = safeSpawn(config.claudeBin, args, { cwd });
@@ -95,16 +95,70 @@ export function runClaudeStep(
     }
   };
 
-  child.stdout?.setEncoding("utf8");
-  child.stderr?.setEncoding("utf8");
-
-  child.stdout?.on("data", (chunk: string) => {
-    for (const line of splitLines(stdoutBuf, chunk)) {
-      if (line.length === 0) continue;
+  let sawStructuredEvent = false;
+  let sawResult = false;
+  let reportedError = false;
+  const usedModels = new Set<string>();
+  const emitText = (text: string) => {
+    for (const line of text.split(/\r?\n/)) {
+      if (!line.length) continue;
       onLog({ stream: "stdout", text: line });
       appendOutput(line);
       failureLines.push(line);
     }
+  };
+
+  const consumeStdout = (line: string) => {
+    if (!line.length) return;
+    let event: Record<string, unknown>;
+    try {
+      const value: unknown = JSON.parse(line);
+      if (typeof value !== "object" || value === null || !("type" in value)) {
+        if (!sawStructuredEvent) emitText(line);
+        return;
+      }
+      event = value as Record<string, unknown>;
+    } catch {
+      // Preserve diagnostics or output from old/test CLI wrappers, without
+      // passing malformed stream envelopes into the review JSON parser.
+      if (!sawStructuredEvent) emitText(line);
+      return;
+    }
+
+    sawStructuredEvent = true;
+    if (event.type !== "result") return;
+    sawResult = true;
+    reportedError =
+      event.is_error === true ||
+      (typeof event.subtype === "string" && event.subtype.startsWith("error_"));
+    // The request alias and session init model are not evidence of usage.
+    if (
+      typeof event.modelUsage === "object" &&
+      event.modelUsage !== null &&
+      !Array.isArray(event.modelUsage)
+    ) {
+      for (const [id, usage] of Object.entries(event.modelUsage)) {
+        if (typeof usage !== "object" || usage === null || Array.isArray(usage)) continue;
+        const { canonicalModel } = usage as { canonicalModel?: unknown };
+        const modelId =
+          typeof canonicalModel === "string" && canonicalModel.trim()
+            ? canonicalModel.trim()
+            : id.trim();
+        if (modelId) usedModels.add(modelId);
+      }
+    }
+    // Only the final answer is the review payload (never tool/assistant events).
+    if (typeof event.result === "string") emitText(event.result);
+    if (Array.isArray(event.errors)) {
+      for (const error of event.errors) if (typeof error === "string") emitText(error);
+    }
+  };
+
+  child.stdout?.setEncoding("utf8");
+  child.stderr?.setEncoding("utf8");
+
+  child.stdout?.on("data", (chunk: string) => {
+    for (const line of splitLines(stdoutBuf, chunk)) consumeStdout(line);
   });
 
   child.stderr?.on("data", (chunk: string) => {
@@ -125,9 +179,7 @@ export function runClaudeStep(
       // final newline the last line — the end of the JSON — was dropped from
       // what got parsed.
       if (stdoutBuf.partial) {
-        onLog({ stream: "stdout", text: stdoutBuf.partial });
-        appendOutput(stdoutBuf.partial);
-        failureLines.push(stdoutBuf.partial);
+        consumeStdout(stdoutBuf.partial);
         stdoutBuf.partial = "";
       }
       if (stderrBuf.partial) {
@@ -136,11 +188,17 @@ export function runClaudeStep(
         stderrBuf.partial = "";
       }
 
-      const exited = !cancelled && exitCode === 0;
+      const exited =
+        !cancelled && exitCode === 0 && !reportedError && (!sawStructuredEvent || sawResult);
+      const modelObservation = {
+        requested: model || null,
+        used: usedModels.size ? [...usedModels] : null,
+      };
       const summary = tailSummary.trim() || null;
 
       if (action !== "review") {
         resolve({
+          modelObservation,
           exitCode,
           success: exited,
           cancelled,
@@ -159,13 +217,22 @@ export function runClaudeStep(
             text: `CLAUDE_REVIEW_FAILED(${failure.kind}): ${failure.message} (exitCode=${String(exitCode)})`,
           });
         }
-        resolve({ exitCode, success: false, cancelled, summary, review: null, failure });
+        resolve({
+          modelObservation,
+          exitCode,
+          success: false,
+          cancelled,
+          summary,
+          review: null,
+          failure,
+        });
         return;
       }
 
       const parsed = parseReviewJson(reviewOutput);
       if (parsed.ok) {
         resolve({
+          modelObservation,
           exitCode,
           success: true,
           cancelled,
@@ -190,6 +257,7 @@ export function runClaudeStep(
         text: `CLAUDE_REVIEW_UNUSABLE(${failure.kind}): ${failure.message}`,
       });
       resolve({
+        modelObservation,
         exitCode,
         success: false,
         cancelled,

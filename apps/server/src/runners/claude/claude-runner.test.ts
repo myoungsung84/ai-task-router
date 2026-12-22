@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import childProcess, { ChildProcess } from "node:child_process";
-import { it } from "node:test";
+import { PassThrough } from "node:stream";
+import { it, type TestContext } from "node:test";
 import type { StepPermission } from "@ai-task-router/shared";
 import { config } from "../../config";
 import { runClaudeStep } from "./claude-runner";
@@ -64,9 +65,92 @@ for (const scenario of cases) {
     assert.deepEqual(call.arguments[1], [
       "-p",
       prompt,
+      "--output-format",
+      "stream-json",
+      "--verbose",
       ...scenario.expectedModeArgs,
       "--model",
       "test-model",
     ]);
   });
 }
+
+function mockClaudeStdout(t: TestContext) {
+  const child = new ChildProcess();
+  const stdout = new PassThrough();
+  Object.defineProperty(child, "stdout", { value: stdout });
+  t.mock.method(childProcess, "spawn", () => child);
+  return { child, stdout };
+}
+
+it("records reported model IDs and parses only the terminal review answer", async (t) => {
+  const { child, stdout } = mockClaudeStdout(t);
+  const logs: string[] = [];
+  const run = runClaudeStep(
+    "review",
+    "read-only",
+    "opus",
+    "Review",
+    "Task",
+    process.cwd(),
+    ({ text }) => logs.push(text),
+  );
+  stdout.write(
+    JSON.stringify({ type: "system", subtype: "init", model: "unverified-init" }) + "\n",
+  );
+  stdout.write(
+    JSON.stringify({
+      type: "assistant",
+      message: { content: [{ type: "text", text: "not the final review" }] },
+    }) + "\n",
+  );
+  const review = JSON.stringify({ result: "PASS", issues: [] });
+  const resultLine = JSON.stringify({
+    type: "result",
+    subtype: "success",
+    result: review,
+    modelUsage: {
+      "provider-opus": { canonicalModel: "claude-opus-example" },
+      "secondary-model": {},
+    },
+  });
+  stdout.write(resultLine.slice(0, 20));
+  stdout.write(resultLine.slice(20)); // intentionally no final newline
+  child.emit("close", 0);
+  const outcome = await run.result;
+  assert.equal(outcome.success, true);
+  assert.equal(outcome.review?.result, "PASS");
+  assert.deepEqual(outcome.modelObservation, {
+    requested: "opus",
+    used: ["claude-opus-example", "secondary-model"],
+  });
+  assert.deepEqual(logs, [review]);
+});
+
+it("does not call the init model used when no usage was reported", async (t) => {
+  const { child, stdout } = mockClaudeStdout(t);
+  const run = runClaudeStep(
+    "implement",
+    "write",
+    null,
+    "Implement",
+    "Task",
+    process.cwd(),
+    () => {},
+  );
+  stdout.write(
+    JSON.stringify({ type: "system", subtype: "init", model: "unverified-init" }) + "\n",
+  );
+  stdout.write(
+    JSON.stringify({
+      type: "result",
+      subtype: "error_during_execution",
+      is_error: true,
+      errors: ["usage limit reached"],
+    }),
+  );
+  child.emit("close", 0);
+  const outcome = await run.result;
+  assert.equal(outcome.success, false);
+  assert.deepEqual(outcome.modelObservation, { requested: null, used: null });
+});

@@ -1,4 +1,4 @@
-import type { ReviewOutcome } from "@ai-task-router/shared";
+import type { ReviewOutcome, StepModelObservation } from "@ai-task-router/shared";
 import type { RunFailure } from "./common/run-failure";
 
 export interface RunnerLogLine {
@@ -13,6 +13,7 @@ export interface AgentRunHandle {
 
 /** Outcome of one Workflow Step's CLI run, regardless of which agent ran it. */
 export interface AgentRunOutcome {
+  modelObservation?: StepModelObservation;
   exitCode: number | null;
   success: boolean;
   cancelled: boolean;

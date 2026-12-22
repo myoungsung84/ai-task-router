@@ -251,7 +251,16 @@ export function roleOverridesFromWorkflow(
   return overrides;
 }
 
+/** Model metadata observed by the runner, not reconstructed from old tasks. */
+export interface StepModelObservation {
+  /** The argument actually passed to the CLI; null lets it choose its default. */
+  requested: string | null;
+  /** Model IDs reported as used by the CLI; null means no reliable report. */
+  used: string[] | null;
+}
+
 export interface WorkflowStepResult {
+  modelObservation?: StepModelObservation;
   exitCode: number | null;
   success: boolean;
   /** Last chunk of the agent's own output, for a quick glance without opening full logs. */
